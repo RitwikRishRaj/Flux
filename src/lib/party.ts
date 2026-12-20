@@ -11,12 +11,11 @@ let PARTY_URL: string | undefined;
 export const partyOrigin = () =>
   process.env.NODE_ENV === "development" ? process.env.NEXT_PUBLIC_PARTYKIT_URL ?? "" : "";
 
+// Opens the room as soon as the page starts, without waiting for Monaco (a ~1 MB download): the code can be shown
+// as plain text the moment it arrives, and bind() attaches the editor once it has loaded.
 export function connect(
   roomId: string,
-  editor: monacoNS.editor.IStandaloneCodeEditor,
-  model: monacoNS.editor.ITextModel,
   user: { id: string; name: string; color: string },
-  monaco: typeof monacoNS,
   editorId: string = "main"
 ) {
   PARTY_URL ??= partyOrigin() || window.location.origin;
@@ -103,22 +102,24 @@ export function connect(
 
   let binding: any;
   let bound = false;
-  // Fetched while the socket connects, not after the first sync: it is a large chunk and the starter waits on it.
+  let target: { editor: monacoNS.editor.IStandaloneCodeEditor; model: monacoNS.editor.ITextModel } | null = null;
+  // Fetched while the socket connects; it shares the Monaco chunk the editor itself needs.
   const yMonaco = import("y-monaco");
 
-  // "sync" fires again on every disconnect (false) and reconnect (true). Bind once: a second binding on the same model
-  // writes every edit into the doc again, so a language switch's starter showed up several times.
-  provider.on("sync", (synced: boolean) => {
-    if (synced && !bound && !model.isDisposed()) {
-      bound = true;
-      yMonaco.then(({ MonacoBinding }) => {
-        if (model.isDisposed()) return;
-        binding = new MonacoBinding(ytext, model, new Set([editor]), provider.awareness);
-        // Monaco defaults to CRLF on Windows; the shared text must be LF everywhere or offsets differ between users.
-        model.setEOL(0); // EndOfLineSequence.LF
-      }).catch(err => console.error("Failed to load MonacoBinding:", err));
-    }
-  });
+  // Binds once both the room's state and the editor are in, whichever comes last. Once only: "sync" fires again on
+  // every disconnect (false) and reconnect (true), and a second binding on the same model writes every edit twice.
+  const tryBind = () => {
+    if (!provider.synced || bound || !target || target.model.isDisposed()) return;
+    bound = true;
+    const { editor, model } = target;
+    yMonaco.then(({ MonacoBinding }) => {
+      if (model.isDisposed()) return;
+      binding = new MonacoBinding(ytext, model, new Set([editor]), provider.awareness);
+      // Monaco defaults to CRLF on Windows; the shared text must be LF everywhere or offsets differ between users.
+      model.setEOL(0); // EndOfLineSequence.LF
+    }).catch(err => console.error("Failed to load MonacoBinding:", err));
+  };
+  provider.on("sync", (synced: boolean) => { if (synced) tryBind(); });
 
   // Clean up awareness on pagehide to prevent ghosts
   const onUnload = () => provider.awareness.setLocalState(null);
@@ -133,6 +134,8 @@ export function connect(
     },
     // isSynced is still false while the server's saved state is being applied, so callers can tell history from live edits.
     {
+      doc, code: ytext,
+      bind: (editor: monacoNS.editor.IStandaloneCodeEditor, model: monacoNS.editor.ITextModel) => { target = { editor, model }; tryBind(); },
       getRoomState: () => roomState, getAwareness: () => provider.awareness, getStdin: () => stdin, isSynced: () => provider.synced,
       // A request to the room (run, runTests, language), sent as a y-partyserver custom message on the same websocket, after any edits.
       // false when not connected: sendMessage would drop it (or throw while connecting) without a word.

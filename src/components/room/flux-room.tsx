@@ -18,7 +18,7 @@ import { WebStudio } from "@/components/room/web-studio";
 
 const Editor = dynamic(() => import("@/lib/monaco-editor"), {
   ssr: false,
-  loading: () => <div className="flex h-full items-center justify-center text-sm text-primary/40">Loading editor…</div>,
+  loading: () => null, // the code shows as plain text meanwhile (codePreview)
 });
 
 type Tab = "output" | "input" | "tests";
@@ -58,7 +58,9 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
   const modelRef = useRef<monacoNS.editor.ITextModel | null>(null);
   const stdinEditorRef = useRef<monacoNS.editor.IStandaloneCodeEditor | null>(null);
   const stdinModelRef = useRef<monacoNS.editor.ITextModel | null>(null);
-  const disconnectRef = useRef<(() => void) | null>(null);
+  const bindRef = useRef<((editor: monacoNS.editor.IStandaloneCodeEditor, model: monacoNS.editor.ITextModel) => void) | null>(null);
+  const [codePreview, setCodePreview] = useState("");
+  const [editorReady, setEditorReady] = useState(false);
   const disconnectStdinRef = useRef<(() => void) | null>(null);
   const roomStateRef = useRef<Y.Map<string> | null>(null);
   const awarenessRef = useRef<any>(null);
@@ -88,10 +90,123 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
     };
   }, []);
 
+  // The room opens with the page, not with the editor: the editor is a large download, and the room's state
+  // (code, language, people, tests, results) doesn't need it.
   useEffect(() => {
+    const [disconnect, { bind, code, getRoomState, getAwareness, getStdin, isSynced, send, refused: onRefused }] = connect(id, user, "main");
+    bindRef.current = bind;
+    if (editorRef.current) bind(editorRef.current, editorRef.current.getModel()!); // the editor may already be in
+
+    // The room's code as plain text while Monaco is still downloading, so it shows as soon as the room answers.
+    const showCode = () => { if (!editorRef.current) setCodePreview(code.toString()); }; // stops once the editor is in
+    code.observe(showCode);
+    showCode();
+    sendRef.current = send;
+    onRefused(() => setRefused(true));
+    roomStateRef.current = getRoomState();
+    awarenessRef.current = getAwareness();
+    stdinRef.current = getStdin();
+    setConn({ doc: getRoomState().doc!, awareness: getAwareness() });
+
+    // Language changes from other users, and the saved language arriving on first sync after a reload.
+    // Only the language follows; the code itself comes from Yjs, so nothing is overwritten.
+    roomStateRef.current.observe(event => {
+      const saved = roomStateRef.current?.get("compilerId");
+      // A room saved before an id was retired (e.g. dotnet-csharp-9) opens on the id it runs as now.
+      const newCompilerId = saved ? (RETIRED[saved] ?? saved) : saved;
+      if (!newCompilerId || !COMPILERS.some(c => c.id === newCompilerId)) return;
+      setCompilerId(newCompilerId as CompilerId);
+      // Tell others, but not the switcher and not for saved state replayed on load (not yet synced).
+      const own = ownSwitch.current === newCompilerId;
+      if (own) ownSwitch.current = null;
+      if (!own && isSynced() && event.keysChanged.has("compilerId")) {
+        const by = cleanName(roomStateRef.current?.get("compilerBy"), "Someone");
+        setNotice({ text: `${by} switched to ${byId(newCompilerId as CompilerId).label}`, key: Date.now() });
+      }
+    });
+
+    // Listen for awareness changes (remote users)
+    awarenessRef.current.on("change", () => {
+      const meta = awarenessRef.current.meta;
+      const states = awarenessRef.current.getStates();
+      
+      // Group by user.id, keep most recently updated per user
+      const byUser = new Map<string, { user: { id: string; name: string; color: string }; lastUpdated: number; activeTab?: Tab }>();
+      states.forEach((state: any, clientId: number) => {
+        if (clientId !== awarenessRef.current.clientID && state.user?.id) {
+          const lastUpdated = meta.get(clientId)?.lastUpdated ?? 0;
+          const existing = byUser.get(state.user.id);
+          if (!existing || lastUpdated > existing.lastUpdated) {
+            // Validate activeTab
+            const tabValue = state.activeTab;
+            const validTab = (tabValue === "output" || tabValue === "input" || tabValue === "tests") ? tabValue : undefined;
+            byUser.set(state.user.id, { user: state.user, lastUpdated, activeTab: validTab });
+          }
+        }
+      });
+      
+      setRemoteUsers(Array.from(byUser.values()).map(v => v.user));
+      
+      // Build tab presence map
+      const newTabPresence = new Map<Tab, Array<{ id: string; name: string; color: string }>>();
+      (['output', 'input', 'tests'] as Tab[]).forEach(t => newTabPresence.set(t, []));
+      
+      byUser.forEach(data => {
+        if (data.activeTab) {
+          const list = newTabPresence.get(data.activeTab);
+          if (list) list.push(data.user);
+        }
+      });
+      
+      setTabPresence(newTabPresence);
+    });
+
+    // Observe shared tests
+    const doc = roomStateRef.current.doc!;
+    testsRef.current = doc.getArray<TestItem>("tests");
+    stdinRef.current = doc.getText("stdin");
+    lastRunRef.current = doc.getMap<any>("lastRun");
+    testRunRef.current = doc.getMap<any>("testRun");
+    
+    const updateTests = () => {
+      const caseArr = (testsRef.current?.toArray() || []).map(asTest);
+      const valid = caseArr.filter((tc): tc is TestCase => 
+        tc && typeof tc.id === "string" && typeof tc.stdin === "string" && typeof tc.expectedOutput === "string"
+      );
+      setTests(valid.slice(0, 50));
+    };
+    
+    testsRef.current.observeDeep(updateTests); // deep: field edits inside a test's Y.Map
+    updateTests();
+    
+    // Observe lastRun
+    const updateLastRun = () => { if (lastRunRef.current) setLastRun(readLastRun(lastRunRef.current)); };
+    lastRunRef.current.observe(updateLastRun);
+    updateLastRun();
+    
+    // Observe testRun
+    const updateTestRun = () => { if (testRunRef.current) setTestRun(readTestRun(testRunRef.current)); };
+    testRunRef.current.observe(updateTestRun);
+    updateTestRun();
+    
+    // The room's run in progress, written by the room itself.
+    const runStateMap = doc.getMap<any>("runState");
+    const updateRunState = () => {
+      const active = runStateMap.get("active");
+      setRunState({
+        active: active === "run" || active === "tests" ? active : null,
+        by: cleanName(runStateMap.get("by")),
+        note: typeof runStateMap.get("note") === "string" ? runStateMap.get("note") : null,
+      });
+    };
+    runStateMap.observe(updateRunState);
+    updateRunState();
+
     return () => {
-      if (disconnectRef.current) disconnectRef.current();
-      if (disconnectStdinRef.current) disconnectStdinRef.current();
+      code.unobserve(showCode);
+      bindRef.current = null;
+      disconnect();
+      disconnectStdinRef.current?.();
     };
   }, [id]);
 
@@ -303,7 +418,11 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
                 </div>
               )}
             </div>
-            <div className="min-h-[16rem] flex-1">
+            <div className="relative min-h-[16rem] flex-1">
+              {/* Until Monaco is in: the same text, laid out like the editor (14 px, 19 px lines, gutter), read-only. */}
+              {!editorReady && (codePreview
+                ? <pre aria-label="Code (loading editor)" className="absolute inset-0 overflow-hidden whitespace-pre pl-[64px] pt-[3px] font-mono text-[14px] leading-[19px] text-primary/90">{codePreview}</pre>
+                : <div className="absolute inset-0 flex items-center justify-center text-sm text-primary/40">Loading editor…</div>)}
               <Editor
                 language={compiler.monaco}
                 theme="flux"
@@ -315,110 +434,8 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
                   modelRef.current = editor.getModel();
                   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => runRef.current());
                   editor.getDomNode()?.setAttribute("data-editor", "main");
-                  if (!disconnectRef.current && modelRef.current) {
-                    const [disconnect, { getRoomState, getAwareness, getStdin, isSynced, send, refused: onRefused }] = connect(id, editor, modelRef.current, user, monaco, "main");
-                    disconnectRef.current = disconnect;
-                    sendRef.current = send;
-                    onRefused(() => setRefused(true));
-                    roomStateRef.current = getRoomState();
-                    awarenessRef.current = getAwareness();
-                    stdinRef.current = getStdin();
-                    setConn({ doc: getRoomState().doc!, awareness: getAwareness() });
-
-                    // Language changes from other users, and the saved language arriving on first sync after a reload.
-                    // Only the language follows; the code itself comes from Yjs, so nothing is overwritten.
-                    roomStateRef.current.observe(event => {
-                      const saved = roomStateRef.current?.get("compilerId");
-                      // A room saved before an id was retired (e.g. dotnet-csharp-9) opens on the id it runs as now.
-                      const newCompilerId = saved ? (RETIRED[saved] ?? saved) : saved;
-                      if (!newCompilerId || !COMPILERS.some(c => c.id === newCompilerId)) return;
-                      setCompilerId(newCompilerId as CompilerId);
-                      // Tell others, but not the switcher and not for saved state replayed on load (not yet synced).
-                      const own = ownSwitch.current === newCompilerId;
-                      if (own) ownSwitch.current = null;
-                      if (!own && isSynced() && event.keysChanged.has("compilerId")) {
-                        const by = cleanName(roomStateRef.current?.get("compilerBy"), "Someone");
-                        setNotice({ text: `${by} switched to ${byId(newCompilerId as CompilerId).label}`, key: Date.now() });
-                      }
-                    });
-
-                    // Listen for awareness changes (remote users)
-                    awarenessRef.current.on("change", () => {
-                      const meta = awarenessRef.current.meta;
-                      const states = awarenessRef.current.getStates();
-                      
-                      // Group by user.id, keep most recently updated per user
-                      const byUser = new Map<string, { user: { id: string; name: string; color: string }; lastUpdated: number; activeTab?: Tab }>();
-                      states.forEach((state: any, clientId: number) => {
-                        if (clientId !== awarenessRef.current.clientID && state.user?.id) {
-                          const lastUpdated = meta.get(clientId)?.lastUpdated ?? 0;
-                          const existing = byUser.get(state.user.id);
-                          if (!existing || lastUpdated > existing.lastUpdated) {
-                            // Validate activeTab
-                            const tabValue = state.activeTab;
-                            const validTab = (tabValue === "output" || tabValue === "input" || tabValue === "tests") ? tabValue : undefined;
-                            byUser.set(state.user.id, { user: state.user, lastUpdated, activeTab: validTab });
-                          }
-                        }
-                      });
-                      
-                      setRemoteUsers(Array.from(byUser.values()).map(v => v.user));
-                      
-                      // Build tab presence map
-                      const newTabPresence = new Map<Tab, Array<{ id: string; name: string; color: string }>>();
-                      (['output', 'input', 'tests'] as Tab[]).forEach(t => newTabPresence.set(t, []));
-                      
-                      byUser.forEach(data => {
-                        if (data.activeTab) {
-                          const list = newTabPresence.get(data.activeTab);
-                          if (list) list.push(data.user);
-                        }
-                      });
-                      
-                      setTabPresence(newTabPresence);
-                    });
-
-                    // Observe shared tests
-                    const doc = roomStateRef.current.doc!;
-                    testsRef.current = doc.getArray<TestItem>("tests");
-                    stdinRef.current = doc.getText("stdin");
-                    lastRunRef.current = doc.getMap<any>("lastRun");
-                    testRunRef.current = doc.getMap<any>("testRun");
-                    
-                    const updateTests = () => {
-                      const caseArr = (testsRef.current?.toArray() || []).map(asTest);
-                      const valid = caseArr.filter((tc): tc is TestCase => 
-                        tc && typeof tc.id === "string" && typeof tc.stdin === "string" && typeof tc.expectedOutput === "string"
-                      );
-                      setTests(valid.slice(0, 50));
-                    };
-                    
-                    testsRef.current.observeDeep(updateTests); // deep: field edits inside a test's Y.Map
-                    updateTests();
-                    
-                    // Observe lastRun
-                    const updateLastRun = () => { if (lastRunRef.current) setLastRun(readLastRun(lastRunRef.current)); };
-                    lastRunRef.current.observe(updateLastRun);
-                    updateLastRun();
-                    
-                    // Observe testRun
-                    const updateTestRun = () => { if (testRunRef.current) setTestRun(readTestRun(testRunRef.current)); };
-                    testRunRef.current.observe(updateTestRun);
-                    updateTestRun();
-                    
-                    // The room's run in progress, written by the room itself.
-                    const runStateMap = doc.getMap<any>("runState");
-                    const updateRunState = () => {
-                      const active = runStateMap.get("active");
-                      setRunState({
-                        active: active === "run" || active === "tests" ? active : null,
-                        by: cleanName(runStateMap.get("by")),
-                        note: typeof runStateMap.get("note") === "string" ? runStateMap.get("note") : null,
-                      });
-                    };
-                    runStateMap.observe(updateRunState);
-                    updateRunState();
-                  }
+                  setEditorReady(true);
+                  bindRef.current?.(editor, editor.getModel()!);
                 }}
                 options={{
                   fontSize: 14,
