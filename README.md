@@ -149,7 +149,7 @@ The whole thing runs on Cloudflare's free tier.
 - Anyone with a room's link can open it, so don't put secrets in a room.
 - Code and input are sent to onlinecompiler.io when someone presses Run.
 - Rooms are deleted a couple of minutes after the last person leaves.
-- Runs share a daily budget, so heavy use may hit the limit until the next UTC day.
+- Runs share a daily budget, and each room can run up to 300 times a day, so heavy use may hit a limit until the next UTC day.
 
 The full policy is at [flux.rq3.workers.dev/privacy](https://flux.rq3.workers.dev/privacy).
 

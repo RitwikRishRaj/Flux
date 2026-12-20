@@ -3,9 +3,6 @@
 import { MAX_TEST_FIELD, MAX_TESTS, type TestCaseInput } from "./limits";
 import { resolveCompiler, type CompilerList } from "./compilers";
 
-export const ROOM_RE = /^[^\x00-\x1F\x7F]{1,128}$/; // any room the page can open (it takes the URL segment as is)
-export const RUN_ID_RE = /^[A-Za-z0-9-]{1,64}$/;    // crypto.randomUUID() from the browser
-
 type Checked<T> = { ok: true; value: T } | { ok: false; error: string };
 
 // Code and compiler shared by both kinds of request. The compiler comes back resolved (retired ids mapped).
@@ -18,6 +15,12 @@ export const checkCode = (body: { compiler?: unknown; code?: unknown }, compiler
   if (/[\x00-\x08\x0E-\x1F]/.test(code)) return { ok: false, error: "Code contains invalid characters" };
   return { ok: true, value: { compiler, code } };
 };
+
+// Test cases as the tests tab stores them (Y.Maps; plain objects in rooms saved earlier), as the API names their fields.
+// Only the first MAX_TESTS run.
+export const casesFromDoc = (items: unknown[]) => items.slice(0, MAX_TESTS)
+  .map(item => (typeof (item as { toJSON?: unknown })?.toJSON === "function" ? (item as { toJSON(): unknown }).toJSON() : item) as Record<string, unknown> | null)
+  .map(t => ({ id: String(t?.id ?? ""), input: t?.stdin, expected_output: t?.expectedOutput }));
 
 export const checkTests = (tests: unknown): Checked<TestCaseInput[]> => {
   if (!Array.isArray(tests) || tests.length < 1) return { ok: false, error: "Add at least one test" };

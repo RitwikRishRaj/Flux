@@ -7,7 +7,6 @@ const OFFLINE = "Not connected to the room right now, so that wasn't sent. Try a
 export const messageFor = (code: string, data: Record<string, any>, status: number): string => {
   switch (code) {
     case "busy": return "The run queue is busy. Try again in a moment.";
-    case "room_busy": return "Someone in this room is already running code.";
     case "monthly_cap": {
       const resets = typeof data.resets_at === "string" ? new Date(data.resets_at) : null;
       const when = resets && !isNaN(resets.getTime()) ? ` They reset on ${resets.toLocaleDateString(undefined, { day: "numeric", month: "long" })}.` : "";

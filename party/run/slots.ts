@@ -31,7 +31,6 @@ export class SlotPool {
   }
 
   get freeSlots() { this.expireLeases(); return this.free; }
-  get queued() { return this.waiting.length; }
 
   private take(want: number): Lease {
     const slots = Math.min(want, this.free);

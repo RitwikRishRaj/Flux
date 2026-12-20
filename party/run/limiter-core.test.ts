@@ -2,7 +2,7 @@
 // The Limiter's decisions with a fake clock and storage; no network.
 import { describe, test } from "vitest";
 import assert from "node:assert";
-import { DEFAULT_DAILY_BUDGET, LimiterCore, parseDailyBudget, type KvStorage } from "./limiter-core";
+import { DEFAULT_DAILY_BUDGET, LimiterCore, parseDailyBudget, roomRunsAfter, type KvStorage } from "./limiter-core";
 import { SlotPool } from "./slots";
 import type { RunStatus } from "./status";
 import type { CompilerList } from "./compilers";
@@ -94,5 +94,17 @@ describe("status and compiler list", () => {
     tick(5 * 60 * 1000);
     await core.compilers();
     assert.strictEqual(loads.compilers, 2, "retried after 5 minutes");
+  });
+});
+
+describe("roomRunsAfter", () => {
+  const day1 = Date.parse("2026-11-22T23:59:00Z"), day2 = Date.parse("2026-11-23T00:01:00Z");
+  test("counts up to the room's limit, then refuses", () => {
+    assert.deepStrictEqual(roomRunsAfter(undefined, day1, 32, 40), { day: "2026-11-22", used: 32 });
+    assert.deepStrictEqual(roomRunsAfter({ day: "2026-11-22", used: 32 }, day1, 8, 40), { day: "2026-11-22", used: 40 });
+    assert.strictEqual(roomRunsAfter({ day: "2026-11-22", used: 40 }, day1, 1, 40), null);
+  });
+  test("a new UTC day starts from zero", () => {
+    assert.deepStrictEqual(roomRunsAfter({ day: "2026-11-22", used: 40 }, day2, 1, 40), { day: "2026-11-23", used: 1 });
   });
 });

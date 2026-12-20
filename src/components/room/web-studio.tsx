@@ -20,8 +20,6 @@ type FileKey = (typeof FILES)[number]["key"];
 const ZOOM_MIN = 25, ZOOM_MAX = 200, ZOOM_STEP = 25;
 const ICON_BTN = "flex h-8 w-8 items-center justify-center rounded-full text-primary/60 transition-colors duration-300 hover:bg-white/[0.06] hover:text-primary active:scale-95 disabled:pointer-events-none disabled:opacity-30";
 
-export { buildSrcDoc };
-
 // The new tab is a blob page at the app's origin, so user code must stay inside a sandboxed iframe there too.
 export const buildPreviewPage = (srcDoc: string) =>
   `<!doctype html><html><head><meta charset="utf-8"><title>Flux preview</title>` +

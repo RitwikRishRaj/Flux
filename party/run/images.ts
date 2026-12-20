@@ -1,8 +1,8 @@
 // Charts from a run: the API returns files written to $OUTPUT_DIR (and each plt.show() figure) as
 // files: [{ name, content_base64, ... }] (docs/run-code "Output files"). PNG and SVG become data: URLs the
 // output panel shows as <img>, which never runs an SVG's scripts.
-// shortcut: 4 images / 600 KB of base64 per run, because the whole room doc is one storage value and one websocket
-// message (1 MiB) for each newcomer; store images outside the doc (R2) if bigger charts are needed.
+// shortcut: 4 images / 600 KB of base64 per run, because the whole room doc goes to each newcomer in one websocket
+// message; store images outside the doc (R2) if bigger charts are needed.
 export const MAX_IMAGES = 4;
 export const MAX_IMAGE_CHARS = 600_000;
 

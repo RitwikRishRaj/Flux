@@ -3,7 +3,6 @@ import { bannerFor, messageFor } from "./run-api";
 
 describe("messageFor", () => {
   it("covers each code from the backend", () => {
-    expect(messageFor("room_busy", {}, 409)).toBe("Someone in this room is already running code.");
     expect(messageFor("monthly_cap", { resets_at: "2026-12-01T00:00:00Z" }, 429)).toContain("Flux has used this month's free runs. They reset on");
     expect(messageFor("monthly_cap", {}, 429)).toBe("Flux has used this month's free runs.");
     expect(messageFor("upstream_down", {}, 502)).toBe("The code runner is having problems. Check status.onlinecompiler.io.");

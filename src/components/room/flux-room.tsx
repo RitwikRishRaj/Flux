@@ -12,7 +12,8 @@ import { LanguagePicker } from "@/components/room/language-picker";
 import { connect, partyOrigin } from "@/lib/party";
 import { bannerFor, messageFor, type RunStatus } from "@/lib/run-api";
 import { TestsTab } from "@/components/tests-tab";
-import type { TestCase, TestResult, TestRunState } from "@/components/tests-tab";
+import type { TestCase, TestRunState } from "@/components/tests-tab";
+import { cleanName, readLastRun, readTestRun, type LastRun } from "@/lib/room-doc";
 import { WebStudio } from "@/components/room/web-studio";
 
 const Editor = dynamic(() => import("@monaco-editor/react"), {
@@ -22,6 +23,11 @@ const Editor = dynamic(() => import("@monaco-editor/react"), {
 
 type Tab = "output" | "input" | "tests";
 const EASE = [0.32, 0.72, 0, 1] as const;
+
+// Tests are Y.Maps so two people editing one test merge field by field. Rooms saved earlier still hold plain objects.
+type TestItem = TestCase | Y.Map<string>;
+const asTest = (item: TestItem) => (item instanceof Y.Map ? (item.toJSON() as TestCase) : item);
+const newTest = (tc: TestCase) => new Y.Map<string>(Object.entries(tc));
 
 export interface RoomUser { id: string; name: string; color: string }
 
@@ -33,13 +39,7 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
   const [remoteUsers, setRemoteUsers] = useState<Array<{ id: string; name: string; color: string }>>([]); // GROUP by user.id, SHOW most recently updated per user; on pagehide, setLocalState(null) to remove ghost
   const [tabPresence, setTabPresence] = useState<Map<Tab, Array<{ id: string; name: string; color: string }>>>(new Map());
   const [tests, setTests] = useState<TestCase[]>([]);
-  // exitCode is null for runs saved before the status line existed; they show no status line.
-  const [lastRun, setLastRun] = useState<{
-    stdout: string; stderr: string; status: string; runBy: string; runById: string; finishedAt: number;
-    exitCode: number | null; signal: number | null; time: string; memory: string; truncated: boolean; timeLimit: number | null; memoryLimit: number | null;
-    errorCode: string | null; error: string; resetsAt: string | null; // a run the room couldn't do (busy, budget, ...)
-    images: { name: string; src: string }[]; imagesCut: boolean; // charts (plt.show(), files in $OUTPUT_DIR)
-  } | null>(null);
+  const [lastRun, setLastRun] = useState<LastRun | null>(null);
   const [testRun, setTestRun] = useState<TestRunState | null>(null);
   // The room's run in progress (code or tests), from the shared doc: the room runs it, so it ends even if its starter leaves.
   const [runState, setRunState] = useState<{ active: "run" | "tests" | null; by: string; note: string | null }>({ active: null, by: "", note: null });
@@ -62,7 +62,7 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
   const disconnectStdinRef = useRef<(() => void) | null>(null);
   const roomStateRef = useRef<Y.Map<string> | null>(null);
   const awarenessRef = useRef<any>(null);
-  const testsRef = useRef<Y.Array<TestCase> | null>(null);
+  const testsRef = useRef<Y.Array<TestItem> | null>(null);
   const stdinRef = useRef<Y.Text | null>(null);
   const lastRunRef = useRef<Y.Map<any> | null>(null);
   const testRunRef = useRef<Y.Map<any> | null>(null);
@@ -115,7 +115,7 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
     const rs = roomStateRef.current;
     rs?.doc!.transact(() => {
       rs.set("compilerId", cid);
-      rs.set("compilerBy", user.name.replace(/["\\<>\n]/g, "").slice(0, 24));
+      rs.set("compilerBy", cleanName(user.name));
     });
   };
 
@@ -179,51 +179,41 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
   }, [tab]);
 
   const addTest = (init?: { stdin: string; expectedOutput: string }) => {
-    if (!testsRef.current) return;
-    testsRef.current.push([{ id: crypto.randomUUID(), stdin: init?.stdin ?? "", expectedOutput: init?.expectedOutput ?? "" }]);
+    testsRef.current?.push([newTest({ id: crypto.randomUUID(), stdin: init?.stdin ?? "", expectedOutput: init?.expectedOutput ?? "" })]);
   };
   // Undo for a delete: back where it was, unless someone already put it back.
   const restoreTest = (tc: TestCase, index: number) => {
     const arr = testsRef.current;
-    if (!arr || arr.toArray().some(t => t.id === tc.id)) return;
-    arr.insert(Math.min(index, arr.length), [{ id: tc.id, stdin: tc.stdin, expectedOutput: tc.expectedOutput }]);
+    if (!arr || arr.toArray().some(t => asTest(t).id === tc.id)) return;
+    arr.insert(Math.min(index, arr.length), [newTest({ id: tc.id, stdin: tc.stdin, expectedOutput: tc.expectedOutput })]);
+  };
+
+  // An edited or deleted test's old result no longer applies. A copy, never the object stored in the doc.
+  const clearResult = (id: string) => {
+    const results = testRunRef.current?.get("results") as Record<string, unknown> | undefined;
+    if (!results || !(id in results)) return;
+    const { [id]: _, ...rest } = results;
+    testRunRef.current!.set("results", rest);
   };
 
   const editTest = (id: string, field: "stdin" | "expectedOutput", value: string) => {
-    if (!testsRef.current) return;
-    const idx = testsRef.current.toArray().findIndex(tc => tc.id === id);
+    const arr = testsRef.current;
+    if (!arr) return;
+    const idx = arr.toArray().findIndex(t => asTest(t).id === id);
     if (idx === -1) return;
-    const tc = testsRef.current.get(idx);
-    if (tc instanceof Y.Map) {
-      tc.set(field, value);
-    } else {
-      // Plain object case: replace the entry
-      const current = tc as TestCase;
-      testsRef.current.delete(idx, 1);
-      testsRef.current.insert(idx, [{ ...current, [field]: value }]);
-    }
-    // Clear the result when case is edited
-    if (testRunRef.current) {
-      const results = testRunRef.current.get("results") as Record<string, any> | undefined;
-      if (results && results[id]) {
-        delete results[id];
-        testRunRef.current.set("results", results);
-      }
-    }
+    const tc = arr.get(idx);
+    if (tc instanceof Y.Map) tc.set(field, value);
+    // A plain object from an older room becomes a Y.Map on its first edit.
+    else arr.doc!.transact(() => { arr.delete(idx, 1); arr.insert(idx, [newTest({ ...tc, [field]: value })]); });
+    clearResult(id);
   };
 
   const deleteTest = (id: string) => {
-    if (!testsRef.current) return;
-    const idx = testsRef.current.toArray().findIndex(tc => tc.id === id);
-    if (idx !== -1) testsRef.current.delete(idx, 1);
-    // Clear the result when case is deleted
-    if (testRunRef.current) {
-      const results = testRunRef.current.get("results") as Record<string, any> | undefined;
-      if (results && results[id]) {
-        delete results[id];
-        testRunRef.current.set("results", results);
-      }
-    }
+    const arr = testsRef.current;
+    if (!arr) return;
+    const idx = arr.toArray().findIndex(t => asTest(t).id === id);
+    if (idx !== -1) arr.delete(idx, 1);
+    clearResult(id);
   };
 
   const tabs: { key: Tab; label: string; icon: typeof Terminal }[] = [
@@ -343,7 +333,7 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
                       setCompilerId(newCompilerId as CompilerId);
                       // Tell others, but not the switcher (local) and not for saved state replayed on load (not yet synced).
                       if (!event.transaction.local && isSynced() && event.keysChanged.has("compilerId")) {
-                        const by = String(roomStateRef.current?.get("compilerBy") ?? "").replace(/["\\<>\n]/g, "").slice(0, 24) || "Someone";
+                        const by = cleanName(roomStateRef.current?.get("compilerBy"), "Someone");
                         setNotice({ text: `${by} switched to ${byId(newCompilerId as CompilerId).label}`, key: Date.now() });
                       }
                     });
@@ -386,122 +376,29 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
 
                     // Observe shared tests
                     const doc = roomStateRef.current.doc!;
-                    testsRef.current = doc.getArray<TestCase>("tests");
+                    testsRef.current = doc.getArray<TestItem>("tests");
                     stdinRef.current = doc.getText("stdin");
                     lastRunRef.current = doc.getMap<any>("lastRun");
                     testRunRef.current = doc.getMap<any>("testRun");
                     
                     const updateTests = () => {
-                      const caseArr = testsRef.current?.toArray() || [];
+                      const caseArr = (testsRef.current?.toArray() || []).map(asTest);
                       const valid = caseArr.filter((tc): tc is TestCase => 
                         tc && typeof tc.id === "string" && typeof tc.stdin === "string" && typeof tc.expectedOutput === "string"
                       );
                       setTests(valid.slice(0, 50));
                     };
                     
-                    testsRef.current.observe(updateTests);
+                    testsRef.current.observeDeep(updateTests); // deep: field edits inside a test's Y.Map
                     updateTests();
                     
                     // Observe lastRun
-                    const updateLastRun = () => {
-                      const lr = lastRunRef.current;
-                      if (!lr) return;
-                      const stdout = lr.get("stdout");
-                      const stderr = lr.get("stderr");
-                      const status = lr.get("status");
-                      const runBy = lr.get("runBy");
-                      const runById = lr.get("runById");
-                      const finishedAt = lr.get("finishedAt");
-                      const num = (k: string) => (typeof lr.get(k) === "number" ? Number(lr.get(k)) : null);
-                      const str = (k: string) => (typeof lr.get(k) === "string" ? String(lr.get(k)).slice(0, 20) : "");
-                      
-                      if (typeof stdout === "string" && typeof stderr === "string" && typeof status === "string") {
-                        setLastRun({
-                          stdout: stdout.slice(0, 50000),
-                          stderr: stderr.slice(0, 50000),
-                          status,
-                          runBy: (typeof runBy === "string" ? runBy : "Anonymous").replace(/["\\<>\n]/g, "").slice(0, 24),
-                          runById: typeof runById === "string" ? runById : "",
-                          finishedAt: typeof finishedAt === "number" ? finishedAt : 0,
-                          exitCode: num("exitCode"),
-                          signal: num("signal"),
-                          time: str("time"),
-                          memory: str("memory"),
-                          truncated: lr.get("truncated") === true,
-                          timeLimit: num("timeLimit"),
-                          memoryLimit: num("memoryLimit"),
-                          errorCode: typeof lr.get("errorCode") === "string" ? String(lr.get("errorCode")) : null,
-                          error: typeof lr.get("error") === "string" ? String(lr.get("error")).slice(0, 500) : "",
-                          resetsAt: typeof lr.get("resetsAt") === "string" ? String(lr.get("resetsAt")) : null,
-                          // Only image data: URLs reach <img src>, whoever wrote the doc.
-                          images: (Array.isArray(lr.get("images")) ? lr.get("images") : [])
-                            .filter((i: any) => typeof i?.src === "string" && /^data:image\/(png|svg\+xml);base64,/.test(i.src))
-                            .slice(0, 4)
-                            .map((i: any) => ({ name: String(i.name ?? "").slice(0, 100), src: i.src })),
-                          imagesCut: lr.get("imagesCut") === true,
-                        });
-                      }
-                    };
-                    
+                    const updateLastRun = () => { if (lastRunRef.current) setLastRun(readLastRun(lastRunRef.current)); };
                     lastRunRef.current.observe(updateLastRun);
                     updateLastRun();
                     
                     // Observe testRun
-                    const updateTestRun = () => {
-                      const tr = testRunRef.current;
-                      if (!tr) return;
-                      const runId = tr.get("runId");
-                      const runBy = tr.get("runBy");
-                      const runById = tr.get("runById");
-                      const startedAt = tr.get("startedAt");
-                      const finishedAt = tr.get("finishedAt");
-                      const interrupted = tr.get("interrupted");
-                      const resultsMap = tr.get("results");
-                      
-                      if (typeof runId === "string") {
-                        const results = new Map<string, TestResult>();
-                        if (resultsMap && typeof resultsMap === "object") {
-                          Object.entries(resultsMap).forEach(([id, data]: [string, any]) => {
-                            if (data && typeof data.status === "string") {
-                              results.set(id, {
-                                status: data.status,
-                                verdict: typeof data.verdict === "string" ? data.verdict : undefined,
-                                truncated: data.truncated === true,
-                                actual: typeof data.actual === "string" ? data.actual.slice(0, 20000) : undefined,
-                                stderr: typeof data.stderr === "string" ? data.stderr.slice(0, 20000) : undefined,
-                                durationMs: typeof data.durationMs === "number" ? data.durationMs : undefined
-                              });
-                            }
-                          });
-                        }
-                        setTestRun({
-                          runId,
-                          runBy: (typeof runBy === "string" ? runBy : "Anonymous").replace(/["\\<>\n]/g, "").slice(0, 24),
-                          runById: typeof runById === "string" ? runById : "",
-                          startedAt: typeof startedAt === "number" ? startedAt : 0,
-                          finishedAt: typeof finishedAt === "number" ? finishedAt : null,
-                          interrupted: interrupted === true,
-                          results,
-                          verdict: typeof tr.get("verdict") === "string" ? tr.get("verdict") : null,
-                          compileError: typeof tr.get("compileError") === "string" ? String(tr.get("compileError")).slice(0, 20000) : null,
-                          error: typeof tr.get("error") === "string"
-                            ? (() => {
-                                // Keep the room's "Batch 2 of 3: " prefix in front of the friendly message for the code.
-                                const raw = String(tr.get("error")).slice(0, 500);
-                                const batch = /^Batch \d+ of \d+: /.exec(raw)?.[0] ?? "";
-                                const code = typeof tr.get("errorCode") === "string" ? String(tr.get("errorCode")) : "";
-                                return batch + messageFor(code, { error: raw.slice(batch.length), resets_at: tr.get("resetsAt") }, 0);
-                              })()
-                            : null,
-                          timeLimit: typeof tr.get("timeLimit") === "number" ? Number(tr.get("timeLimit")) : null,
-                          batchIndex: typeof tr.get("batchIndex") === "number" ? Number(tr.get("batchIndex")) : 0,
-                          batchCount: typeof tr.get("batchCount") === "number" ? Number(tr.get("batchCount")) : 0,
-                        });
-                      } else {
-                        setTestRun(null);
-                      }
-                    };
-                    
+                    const updateTestRun = () => { if (testRunRef.current) setTestRun(readTestRun(testRunRef.current)); };
                     testRunRef.current.observe(updateTestRun);
                     updateTestRun();
                     
@@ -511,7 +408,7 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
                       const active = runStateMap.get("active");
                       setRunState({
                         active: active === "run" || active === "tests" ? active : null,
-                        by: String(runStateMap.get("by") ?? "").replace(/["\\<>\n]/g, "").slice(0, 24),
+                        by: cleanName(runStateMap.get("by")),
                         note: typeof runStateMap.get("note") === "string" ? runStateMap.get("note") : null,
                       });
                     };
@@ -550,7 +447,7 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
                       <span className="inline-flex items-center gap-0.5">
                         {display.map(u => {
                           const color = /^#[0-9a-fA-F]{6}$/.test(u.color) ? u.color : "#5FD0A8";
-                          const name = u.name.replace(/["\\<>\n]/g, "").slice(0, 24) || "Anonymous";
+                          const name = cleanName(u.name, "Anonymous");
                           return (
                             <span
                               key={u.id}

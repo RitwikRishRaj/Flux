@@ -1,10 +1,9 @@
 import { YServer } from "y-partyserver";
 import { routePartykitRequest, type Connection, type ConnectionContext } from "partyserver";
-import type * as Y from "yjs";
 import type { Env } from "./env";
 import { limiterFor } from "./limiter";
 import { runCode, runTests, type JobDeps, type JobError, type TestCaseJob } from "./run/jobs";
-import { checkCode, checkTests } from "./run/validate";
+import { casesFromDoc, checkCode, checkTests } from "./run/validate";
 import { MAX_TESTS } from "./run/limits";
 import { runImages } from "./run/images";
 import { fetchUsage, postUpstream } from "./run/upstream";
@@ -12,6 +11,9 @@ import type { CompilerList } from "./run/compilers";
 import { isAllowedOrigin } from "./run/origin";
 import { verifyTurnstile } from "./run/turnstile";
 import { idleAction, parseIdleMinutes } from "./run/idle";
+import { roomRunsAfter } from "./run/limiter-core";
+import { joinDoc, partKey, splitDoc } from "./run/doc-parts";
+import { cleanName } from "../src/lib/room-doc";
 
 export { Limiter } from "./limiter";
 
@@ -22,8 +24,6 @@ const closedSocket = (code: number, reason: string) => {
   server.close(code, reason);
   return new Response(null, { status: 101, webSocket: client });
 };
-
-const cleanName = (value: unknown) => String(value ?? "").replace(/["\\<>\n]/g, "").slice(0, 24) || "Someone";
 
 export class FluxRoom extends YServer<Env> {
   // Hibernation lets an idle room leave memory while its sockets stay open, so it stops costing duration.
@@ -42,10 +42,13 @@ export class FluxRoom extends YServer<Env> {
   private readonly idleMs = parseIdleMinutes(this.env.ROOM_IDLE_MINUTES) * 60_000;
 
   async onLoad() {
-    const persisted = await this.ctx.storage.get<Uint8Array>("doc");
-    if (persisted) {
+    const count = (await this.ctx.storage.get<number>("docParts")) ?? 1; // rooms saved before parts have just "doc"
+    const keys = Array.from({ length: count }, (_, i) => partKey(i));
+    const stored = await this.ctx.storage.get<Uint8Array>(keys);
+    const parts = keys.map(k => stored.get(k));
+    if (parts.every(Boolean)) {
       const Y = await import("yjs");
-      Y.applyUpdate(this.document, persisted);
+      Y.applyUpdate(this.document, joinDoc(parts as Uint8Array[]));
     }
     // A run saved as in progress can't still be going after a restart (deploy, crash): say so instead of hanging.
     const state = this.document.getMap("runState");
@@ -97,7 +100,7 @@ export class FluxRoom extends YServer<Env> {
 
   async onSave() {
     const Y = await import("yjs");
-    await this.ctx.storage.put("doc", Y.encodeStateAsUpdate(this.document));
+    await this.ctx.storage.put(splitDoc(Y.encodeStateAsUpdate(this.document)));
   }
 
   // Requests from people in the room, over the room's own websocket: { type: "run" | "runTests", by }.
@@ -108,7 +111,7 @@ export class FluxRoom extends YServer<Env> {
     try { request = JSON.parse(message); } catch { return; }
     if ((request.type !== "run" && request.type !== "runTests") || this.running) return; // the UI disables Run meanwhile
     this.running = true;
-    this.runJob(request.type === "runTests", cleanName(request.by))
+    this.runJob(request.type === "runTests", cleanName(request.by, "Someone"))
       .catch(err => console.error("run failed", err))
       .finally(() => { this.running = false; });
   }
@@ -131,10 +134,17 @@ export class FluxRoom extends YServer<Env> {
       };
       const wire = await limiter.compilers().catch(() => null);
       const compilers: CompilerList | null = wire ? { ids: new Set(wire.ids), retired: wire.retired } : null;
-      const checked = checkCode({
+      let checked = checkCode({
         compiler: doc.getMap("roomState").get("compilerId") ?? "python-3.14",
         code: doc.getText("monaco").toString(),
       }, compilers);
+      // Each room has its own daily share, so one client looping Run can't spend the whole app's budget.
+      // Counted only for code that will be sent; a refused request (empty code, unknown compiler) costs nothing.
+      if (checked.ok) {
+        const counted = roomRunsAfter(await this.ctx.storage.get("roomRuns"), Date.now(), isTests ? Math.min(doc.getArray("tests").length, MAX_TESTS) || 1 : 1);
+        if (counted) await this.ctx.storage.put("roomRuns", counted);
+        else checked = { ok: false, error: "This room has used its runs for today. They reset at midnight UTC." };
+      }
       if (isTests) await this.runAllTests(deps, checked, by);
       else await this.runOnce(deps, checked, by);
     } finally {
@@ -160,7 +170,6 @@ export class FluxRoom extends YServer<Env> {
       lastRun.set("stderr", str(data.error, 50000));
       lastRun.set("status", data.exit_code === 0 ? "ok" : "error");
       lastRun.set("runBy", by);
-      lastRun.set("runById", "");
       lastRun.set("finishedAt", Date.now());
       lastRun.set("exitCode", num(data.exit_code));
       lastRun.set("signal", num(data.signal));
@@ -180,16 +189,11 @@ export class FluxRoom extends YServer<Env> {
   private async runAllTests(deps: JobDeps, checked: ReturnType<typeof checkCode>, by: string) {
     const doc = this.document;
     const testRun = doc.getMap<unknown>("testRun");
-    // Test cases as the tests tab stores them: plain objects, or Y.Maps once edited; only the first 32 run.
-    const cases = doc.getArray<unknown>("tests").toArray().slice(0, MAX_TESTS)
-      .map(item => (typeof (item as Y.Map<unknown>)?.toJSON === "function" ? (item as Y.Map<unknown>).toJSON() : item) as Record<string, unknown>)
-      .map(t => ({ id: String(t?.id ?? ""), input: t?.stdin, expected_output: t?.expectedOutput }));
-    const tests = checkTests(cases);
+    const tests = checkTests(casesFromDoc(doc.getArray<unknown>("tests").toArray()));
 
     doc.transact(() => {
       testRun.set("runId", crypto.randomUUID());
       testRun.set("runBy", by);
-      testRun.set("runById", "");
       testRun.set("startedAt", Date.now());
       testRun.set("finishedAt", null);
       testRun.set("interrupted", false);

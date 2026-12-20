@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { buildSrcDoc, buildPreviewPage } from "./web-studio";
+import { buildPreviewPage } from "./web-studio";
+import { buildSrcDoc } from "@/lib/web-preview";
 
 describe("buildSrcDoc", () => {
   it("places html, css and js in the document", () => {

@@ -2,7 +2,7 @@
 
 import { memo, useState, useRef, useEffect, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import type { TestResult } from "@/lib/test-results";
+import type { TestResult, TestRunState } from "@/lib/test-results";
 import { Plus, Trash2, Play, Loader2, ChevronRight, CornerDownLeft } from "lucide-react";
 
 export interface TestCase {
@@ -11,15 +11,7 @@ export interface TestCase {
   expectedOutput: string;
 }
 
-export type { TestResult };
-// The room's last test run, written by the room (party/run/jobs.ts) and shared through Yjs.
-export type TestRunState = {
-  runId: string; runBy: string; runById: string; startedAt: number; finishedAt: number | null; interrupted: boolean;
-  results: Map<string, TestResult>;
-  verdict: string | null; compileError: string | null; error: string | null;
-  timeLimit: number | null; // seconds per test the server chose; fewer tests get more time
-  batchIndex: number; batchCount: number; // progress: tests go in batches small enough to keep the full time limit
-};
+export type { TestResult, TestRunState };
 
 const MAX_CASES = 32;            // the free plan's tests per run-tests request
 const MAX_FIELD = 10000;

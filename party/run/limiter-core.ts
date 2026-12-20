@@ -28,6 +28,14 @@ export const parseDailyBudget = (value: unknown): number => {
 const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 const nextUtcMidnight = (ms: number) => { const d = new Date(ms); d.setUTCHours(24, 0, 0, 0); return d.toISOString(); };
 
+// One room's share of the daily budget (UTC day). The new count to store, or null when this cost would go over.
+// shortcut: a fixed 300 per room, counted when asked (even if the API refuses); make it a var if rooms need more.
+export const ROOM_DAILY_RUNS = 300;
+export const roomRunsAfter = (saved: { day: string; used: number } | undefined, now: number, cost: number, limit = ROOM_DAILY_RUNS) => {
+  const used = saved?.day === utcDay(now) ? saved.used : 0;
+  return used + cost > limit ? null : { day: utcDay(now), used: used + cost };
+};
+
 export class LimiterCore {
   private readonly statusCache: TtlCache<RunStatus>;
   private compilerList: CompilerList | null = null;

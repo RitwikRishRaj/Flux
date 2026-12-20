@@ -23,8 +23,6 @@ export interface HalftonePalette {
   warm: string
 }
 
-export type HalftonePreset = "night" | "paper" | "ember" | "cobalt"
-
 export interface FooterLink {
   label: string
   href?: string
@@ -37,19 +35,17 @@ export interface FooterColumn {
 
 export interface HalftoneWordmarkFooterProps {
   /** The giant word printed in dots. Lowercase reads best. */
-  wordmark?: string
+  wordmark: string
   /** Top-left studio line. */
-  label?: string
+  label: string
   /** The muted line under it. */
-  meta?: string
+  meta: string
   /** Link columns along the top. */
-  columns?: FooterColumn[]
+  columns: FooterColumn[]
   /** Show the back-to-top link (#top: the top of the page, or an element with id="top"). Defaults to true. */
   backToTop?: boolean
-  /** Starting colours. Defaults to "night". */
-  preset?: HalftonePreset
-  /** Colour overrides, merged over the preset. */
-  palette?: { background?: string; ink?: string; warm?: string }
+  /** The footer's colours. */
+  palette: HalftonePalette
   /** Distance between dot centres, in CSS px. Defaults to 6. */
   dotGap?: number
   /** How far the pointer pushes, in CSS px. Defaults to 80. */
@@ -71,19 +67,6 @@ export interface HalftoneWordmarkFooterProps {
   /** Extra root class names. */
   className?: string
 }
-
-const PRESETS: { [K in HalftonePreset]: HalftonePalette } = {
-  night: { background: "#0c0c0b", ink: "#e9e4da", warm: "#e9762b" },
-  paper: { background: "#efebe3", ink: "#17150f", warm: "#c2361c" },
-  ember: { background: "#160a06", ink: "#f2c48c", warm: "#ff5a1f" },
-  cobalt: { background: "#0d1b4d", ink: "#dfe7ff", warm: "#ffcd3c" },
-}
-
-const DEFAULT_COLUMNS: FooterColumn[] = [
-  { title: "Work", links: [{ label: "Index" }, { label: "Archive" }, { label: "Journal" }] },
-  { title: "Studio", links: [{ label: "About" }, { label: "Process" }, { label: "Careers" }] },
-  { title: "Contact", links: [{ label: "hello@halden.co" }, { label: "+47 22 00 41 00" }] },
-]
 
 const SANS_STACK = '"Inter Tight", "Inter Variable", "Inter", "Helvetica Neue", Arial, system-ui, sans-serif'
 const MONO_STACK = '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace'
@@ -189,12 +172,11 @@ const HWF_CSS = `
 `
 
 export default function HalftoneWordmarkFooter({
-  wordmark = "halden",
-  label = "Halden Studio",
-  meta = "©2026 · Oslo / Lisbon",
-  columns = DEFAULT_COLUMNS,
+  wordmark,
+  label,
+  meta,
+  columns,
   backToTop = true,
-  preset = "night",
   palette,
   dotGap = 6,
   radius = 80,
@@ -207,7 +189,7 @@ export default function HalftoneWordmarkFooter({
   height = "560px",
   className = "",
 }: HalftoneWordmarkFooterProps) {
-  const colors = { ...(PRESETS[preset] || PRESETS.night), ...(palette || {}) }
+  const colors = palette
   const rootRef = React.useRef(null as HTMLElement | null)
   const canvasRef = React.useRef(null as HTMLCanvasElement | null)
   const opts = React.useRef({ colors, dotGap, radius, crop, grain, interactive, fontFamily, fontWeight, wordmark })

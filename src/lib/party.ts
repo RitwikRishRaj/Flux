@@ -3,6 +3,7 @@ import YProvider from "y-partyserver/provider";
 import type * as monacoNS from "monaco-editor";
 import { byId } from "./compilers";
 import { getTurnstileToken } from "./turnstile";
+import { cleanName } from "./room-doc";
 
 let PARTY_URL: string | undefined;
 
@@ -78,8 +79,8 @@ export function connect(
     const css = Array.from(clientStyles.entries()).map(([clientId, data], index) => {
       // Security: validate color format
       const color = /^#[0-9a-fA-F]{6}$/.test(data.color) ? data.color : "#5FD0A8";
-      // Security: sanitize name
-      const name = data.name.replace(/["\\<>\n]/g, "").slice(0, 24);
+      // Security: the name goes inside a CSS string, so only safe characters pass
+      const name = cleanName(data.name);
       // Contrast: pick text color based on background brightness
       const textColor = parseInt(color.slice(1), 16) > 0x7FFFFF ? "#000" : "#fff";
       

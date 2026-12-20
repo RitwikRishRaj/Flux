@@ -5,7 +5,9 @@ import assert from "node:assert";
 import { maxBatchSize, runTestsPayload, runTestsWithRetry, sanitize, suggestedTimeLimit, testTimeLimit, type UpstreamResult } from "./limits";
 import { localCompilers, parseCompilerList, resolveCompiler } from "./compilers";
 import { classifyUpstreamFailure, failureFromError, type Usage } from "./upstream";
-import { checkCode, checkTests, ROOM_RE } from "./validate";
+import * as Y from "yjs";
+import { casesFromDoc, checkCode, checkTests } from "./validate";
+import { joinDoc, PART_BYTES, splitDoc } from "./doc-parts";
 import { STATUS_TTL_MS, summarizeStatus, TtlCache } from "./status";
 import { BusyError, SlotPool } from "./slots";
 import { isAllowedOrigin } from "./origin";
@@ -171,9 +173,15 @@ describe("slots", () => {
 });
 
 describe("validate", () => {
-  test("room ids: anything the room page can open, but no control characters", () => {
-    for (const ok of ["reproRoom42", "my-room", "room_1", "a", "Ünïcødé"]) assert.ok(ROOM_RE.test(ok), ok);
-    for (const bad of ["", "x".repeat(129), "a\nb", "a\x00b"]) assert.ok(!ROOM_RE.test(bad), JSON.stringify(bad));
+  test("casesFromDoc reads Y.Map tests and older plain ones alike, at most 32", () => {
+    const doc = new Y.Doc();
+    const arr = doc.getArray<unknown>("tests");
+    arr.push([new Y.Map(Object.entries({ id: "a", stdin: "1", expectedOutput: "2" })), { id: "b", stdin: "3", expectedOutput: "4" }]);
+    assert.deepStrictEqual(casesFromDoc(arr.toArray()), [
+      { id: "a", input: "1", expected_output: "2" },
+      { id: "b", input: "3", expected_output: "4" },
+    ]);
+    assert.strictEqual(casesFromDoc(Array.from({ length: 40 }, () => ({}))).length, 32);
   });
 
   test("checkCode resolves the compiler and rejects empty, oversized or binary code", () => {
@@ -337,5 +345,20 @@ describe("runImages", () => {
     const big = "A".repeat(MAX_IMAGE_CHARS - 4);
     const r = runImages([{ name: "a.png", content_base64: big }, { name: "b.png", content_base64: "AAAAAAAA" }, { name: "c.png", content_base64: "AAAA" }]);
     assert.deepStrictEqual([r.images.map(i => i.name), r.skipped], [["a.png", "c.png"], 1]);
+  });
+});
+
+describe("doc parts", () => {
+  test("a doc over one part's size is split and joins back byte for byte", () => {
+    const update = Uint8Array.from({ length: PART_BYTES * 2 + 5 }, (_, i) => i % 251);
+    const entries = splitDoc(update);
+    assert.strictEqual(entries.docParts, 3);
+    assert.strictEqual((entries["doc:2"] as Uint8Array).length, 5);
+    assert.strictEqual((entries["doc:1"] as Uint8Array).buffer.byteLength, PART_BYTES, "each part owns only its bytes");
+    assert.deepStrictEqual(joinDoc([entries.doc, entries["doc:1"], entries["doc:2"]] as Uint8Array[]), update);
+  });
+
+  test("an empty doc is one empty part", () => {
+    assert.deepStrictEqual(splitDoc(new Uint8Array()), { docParts: 1, doc: new Uint8Array() });
   });
 });
