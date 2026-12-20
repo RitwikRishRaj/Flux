@@ -14,6 +14,7 @@ import { idleAction, parseIdleMinutes } from "./run/idle";
 import { roomRunsAfter } from "./run/limiter-core";
 import { joinDoc, partKey, splitDoc } from "./run/doc-parts";
 import { cleanName } from "../src/lib/room-doc";
+import { seedStarters, switchLanguage } from "./run/starters";
 
 export { Limiter } from "./limiter";
 
@@ -66,6 +67,7 @@ export class FluxRoom extends YServer<Env> {
   }
 
   onConnect(connection: Connection, ctx: ConnectionContext) {
+    seedStarters(this.document); // before super's sync, so the first state this person gets already has the starter
     super.onConnect(connection, ctx);
     void this.ctx.storage.deleteAlarm();
   }
@@ -103,12 +105,14 @@ export class FluxRoom extends YServer<Env> {
     await this.ctx.storage.put(splitDoc(Y.encodeStateAsUpdate(this.document)));
   }
 
-  // Requests from people in the room, over the room's own websocket: { type: "run" | "runTests", by }.
+  // Requests from people in the room, over the room's own websocket: { type: "run" | "runTests", by } and
+  // { type: "language", id, by }.
   // Only someone connected to a real room can send one. The room reads code, input, language and tests from the shared
   // doc and writes results back to it, so a run finishes and everyone sees it even if the person who asked leaves.
   onCustomMessage(_connection: Connection, message: string) {
-    let request: { type?: unknown; by?: unknown };
+    let request: { type?: unknown; by?: unknown; id?: unknown };
     try { request = JSON.parse(message); } catch { return; }
+    if (request.type === "language") { switchLanguage(this.document, request.id, cleanName(request.by, "Someone")); return; }
     if ((request.type !== "run" && request.type !== "runTests") || this.running) return; // the UI disables Run meanwhile
     this.running = true;
     this.runJob(request.type === "runTests", cleanName(request.by, "Someone"))

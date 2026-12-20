@@ -16,7 +16,7 @@ import type { TestCase, TestRunState } from "@/components/tests-tab";
 import { cleanName, readLastRun, readTestRun, type LastRun } from "@/lib/room-doc";
 import { WebStudio } from "@/components/room/web-studio";
 
-const Editor = dynamic(() => import("@monaco-editor/react"), {
+const Editor = dynamic(() => import("@/lib/monaco-editor"), {
   ssr: false,
   loading: () => <div className="flex h-full items-center justify-center text-sm text-primary/40">Loading editor…</div>,
 });
@@ -49,7 +49,7 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
   const [sendError, setSendError] = useState<string | null>(null); // a request that couldn't be sent (not connected)
   const netErr = sendError ?? (lastRun?.errorCode ? messageFor(lastRun.errorCode, { error: lastRun.error, resets_at: lastRun.resetsAt }, 0) : null);
   const [mode, setMode] = useState(initialMode);
-  const [conn, setConn] = useState<{ doc: Y.Doc; awareness: any; whenSynced: (cb: () => void) => () => void } | null>(null);
+  const [conn, setConn] = useState<{ doc: Y.Doc; awareness: any } | null>(null);
   const [offerStarter, setOfferStarter] = useState<CompilerId | null>(null);
   const [notice, setNotice] = useState<{ text: string; key: number } | null>(null);
   const [runStatus, setRunStatus] = useState<RunStatus | null>(null);
@@ -96,7 +96,11 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
   }, [id]);
 
   // The room reads the code, input and language from the shared doc and runs it; results come back the same way.
-  const ask = (message: object) => setSendError(sendRef.current?.(message) ? null : messageFor("offline", {}, 0));
+  const ask = (message: object) => {
+    const sent = !!sendRef.current?.(message);
+    setSendError(sent ? null : messageFor("offline", {}, 0));
+    return sent;
+  };
   const run = () => {
     if (mode === "web" || runningBy) return;
     setTab("output");
@@ -106,17 +110,15 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
   const runRef = useRef(run);
   runRef.current = run;
 
+  // The room switches for everyone: language, who switched, and the new starter if the code is still empty or a starter,
+  // in one step, so two people switching at once can't leave two starters. The picker follows here at once.
+  const ownSwitch = useRef<CompilerId | null>(null); // so the room's echo of our own switch isn't announced to us
   const switchLanguage = (cid: CompilerId) => {
+    if (!ask({ type: "language", id: cid, by: user.name })) return;
+    ownSwitch.current = cid;
     setCompilerId(cid);
-    // Never overwrite real code silently: empty or starter-only gets the new starter, anything else asks first.
-    if (isEmptyOrStarter(editorRef.current?.getValue() ?? "")) replaceCode(byId(cid).hello);
-    else setOfferStarter(cid);
-    // Sync language to other users, with who switched it (one transaction, so both arrive together)
-    const rs = roomStateRef.current;
-    rs?.doc!.transact(() => {
-      rs.set("compilerId", cid);
-      rs.set("compilerBy", cleanName(user.name));
-    });
+    // Never overwrite real code silently: the room leaves it as is, and this offers the starter instead.
+    if (!isEmptyOrStarter(editorRef.current?.getValue() ?? "")) setOfferStarter(cid);
   };
 
   // Writes text over the editor's content as one undoable edit; y-monaco shares it with the room like any keystroke.
@@ -276,7 +278,7 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
         </p>
       )}
 
-      {mode === "web" && conn && <WebStudio doc={conn.doc} awareness={conn.awareness} whenSynced={conn.whenSynced} />}
+      {mode === "web" && conn && <WebStudio doc={conn.doc} awareness={conn.awareness} />}
 
       {/* Hidden, not unmounted: unmounting disposes the model the Yjs binding is attached to. */}
       <div className={`min-h-0 flex-1 flex-col gap-2 lg:flex-row ${mode === "web" ? "hidden" : "flex flux-enter"}`}>
@@ -314,14 +316,14 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
                   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => runRef.current());
                   editor.getDomNode()?.setAttribute("data-editor", "main");
                   if (!disconnectRef.current && modelRef.current) {
-                    const [disconnect, { getRoomState, getAwareness, getStdin, isSynced, whenSynced, send, refused: onRefused }] = connect(id, editor, modelRef.current, user, monaco, "main");
+                    const [disconnect, { getRoomState, getAwareness, getStdin, isSynced, send, refused: onRefused }] = connect(id, editor, modelRef.current, user, monaco, "main");
                     disconnectRef.current = disconnect;
                     sendRef.current = send;
                     onRefused(() => setRefused(true));
                     roomStateRef.current = getRoomState();
                     awarenessRef.current = getAwareness();
                     stdinRef.current = getStdin();
-                    setConn({ doc: getRoomState().doc!, awareness: getAwareness(), whenSynced });
+                    setConn({ doc: getRoomState().doc!, awareness: getAwareness() });
 
                     // Language changes from other users, and the saved language arriving on first sync after a reload.
                     // Only the language follows; the code itself comes from Yjs, so nothing is overwritten.
@@ -331,8 +333,10 @@ export function FluxRoom({ id, user, initialMode }: { id: string; user: RoomUser
                       const newCompilerId = saved ? (RETIRED[saved] ?? saved) : saved;
                       if (!newCompilerId || !COMPILERS.some(c => c.id === newCompilerId)) return;
                       setCompilerId(newCompilerId as CompilerId);
-                      // Tell others, but not the switcher (local) and not for saved state replayed on load (not yet synced).
-                      if (!event.transaction.local && isSynced() && event.keysChanged.has("compilerId")) {
+                      // Tell others, but not the switcher and not for saved state replayed on load (not yet synced).
+                      const own = ownSwitch.current === newCompilerId;
+                      if (own) ownSwitch.current = null;
+                      if (!own && isSynced() && event.keysChanged.has("compilerId")) {
                         const by = cleanName(roomStateRef.current?.get("compilerBy"), "Someone");
                         setNotice({ text: `${by} switched to ${byId(newCompilerId as CompilerId).label}`, key: Date.now() });
                       }

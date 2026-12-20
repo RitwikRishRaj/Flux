@@ -8,12 +8,12 @@ import { ExternalLink, Maximize2, Minimize2, Minus, Plus, RotateCw } from "lucid
 import { FLUX_THEME } from "@/lib/flux-monaco";
 import { buildSrcDoc } from "@/lib/web-preview";
 
-const Editor = dynamic(() => import("@monaco-editor/react"), { ssr: false });
+const Editor = dynamic(() => import("@/lib/monaco-editor"), { ssr: false });
 
 const FILES = [
-  { key: "html", label: "index.html", lang: "html", seed: '<main>\n  <h1>Hello from Flux</h1>\n  <button id="b">Click</button>\n</main>' },
-  { key: "css", label: "style.css", lang: "css", seed: "body {\n  font-family: system-ui, sans-serif;\n  padding: 2rem;\n}" },
-  { key: "js", label: "script.js", lang: "javascript", seed: 'document.getElementById("b").onclick = () => alert("Hi");' },
+  { key: "html", label: "index.html", lang: "html" },
+  { key: "css", label: "style.css", lang: "css" },
+  { key: "js", label: "script.js", lang: "javascript" },
 ] as const;
 type FileKey = (typeof FILES)[number]["key"];
 
@@ -26,7 +26,7 @@ export const buildPreviewPage = (srcDoc: string) =>
   `<style>html,body{margin:0;height:100%}iframe{display:block;border:0;width:100%;height:100%}</style></head>` +
   `<body><iframe sandbox="allow-scripts allow-modals allow-forms" srcdoc="${srcDoc.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"></iframe></body></html>`;
 
-export function WebStudio({ doc, awareness, whenSynced }: { doc: Y.Doc; awareness: any; whenSynced: (cb: () => void) => () => void }) {
+export function WebStudio({ doc, awareness }: { doc: Y.Doc; awareness: any }) {
   const [file, setFile] = useState<FileKey>("html");
   const [srcDoc, setSrcDoc] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
@@ -49,18 +49,12 @@ export function WebStudio({ doc, awareness, whenSynced }: { doc: Y.Doc; awarenes
   const text = (k: FileKey) => doc.getText(`web-${k}`);
 
   useEffect(() => {
-    // Starters only for an empty canvas, and only after the saved files arrive; seeding earlier merged them into real code.
-    const stopWaiting = whenSynced(() => doc.transact(() => {
-      if (FILES.every(f => text(f.key).length === 0)) FILES.forEach(f => text(f.key).insert(0, f.seed));
-    }));
-
     let t: ReturnType<typeof setTimeout>;
     const render = () => setSrcDoc(buildSrcDoc(text("html").toString(), text("css").toString(), text("js").toString()));
     const onChange = () => { clearTimeout(t); t = setTimeout(render, 300); };
     render();
     FILES.forEach(f => text(f.key).observe(onChange));
     return () => {
-      stopWaiting();
       clearTimeout(t);
       FILES.forEach(f => text(f.key).unobserve(onChange));
     };

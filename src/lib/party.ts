@@ -1,8 +1,7 @@
 import * as Y from "yjs";
 import YProvider from "y-partyserver/provider";
 import type * as monacoNS from "monaco-editor";
-import { byId } from "./compilers";
-import { getTurnstileToken } from "./turnstile";
+import { getTurnstileToken, takeRoomToken } from "./turnstile";
 import { cleanName } from "./room-doc";
 
 let PARTY_URL: string | undefined;
@@ -26,11 +25,13 @@ export function connect(
   const ytext = doc.getText("monaco");
   const stdin = doc.getText("stdin");
   const roomState = doc.getMap<string>("roomState");
-  const meta = doc.getMap<unknown>("meta");
 
-  // Connect at once without a Turnstile token: joining or reconnecting to an existing room never waits for one.
-  // Only a brand-new room answers 4001 ("needs a token"); then get one (an invisible challenge takes ~2 s) and retry once.
-  let token: Promise<string | null> | null = null;
+  // Only a brand-new room needs a Turnstile token, on its first connection. The landing page solves one while the name
+  // is typed and hands it over; joining or reconnecting never waits for one. A room that answers 4001 ("needs a token")
+  // to no token or a stale one gets a fresh challenge (an invisible one takes ~2 s) and one retry.
+  const handed = takeRoomToken(roomId);
+  let token: Promise<string | null> | null = handed ? Promise.resolve(handed) : null;
+  let retried = false;
   const provider = new YProvider(PARTY_URL, roomId, doc, {
     party: "main",
     connect: true,
@@ -42,7 +43,7 @@ export function connect(
   let onRefused = () => {};
   provider.on("connection-close", (event: CloseEvent | null) => {
     if (event?.code !== 4001) return;
-    if (!token) { token = getTurnstileToken(10_000); return; } // the provider reconnects; params waits for the token
+    if (!retried) { retried = true; token = getTurnstileToken(10_000); return; } // the provider reconnects; params waits for it
     provider.disconnect(); // refused even with a token (or none could be had): retrying can't help
     onRefused();
   });
@@ -101,27 +102,20 @@ export function connect(
   provider.awareness.on("change", renderCursorStyles);
 
   let binding: any;
-  let seeded = false;
+  let bound = false;
+  // Fetched while the socket connects, not after the first sync: it is a large chunk and the starter waits on it.
+  const yMonaco = import("y-monaco");
 
-  provider.on("sync", () => {
-    if (typeof window !== "undefined" && !model.isDisposed()) {
-      import("y-monaco").then(({ MonacoBinding }) => {
+  // "sync" fires again on every disconnect (false) and reconnect (true). Bind once: a second binding on the same model
+  // writes every edit into the doc again, so a language switch's starter showed up several times.
+  provider.on("sync", (synced: boolean) => {
+    if (synced && !bound && !model.isDisposed()) {
+      bound = true;
+      yMonaco.then(({ MonacoBinding }) => {
         if (model.isDisposed()) return;
         binding = new MonacoBinding(ytext, model, new Set([editor]), provider.awareness);
         // Monaco defaults to CRLF on Windows; the shared text must be LF everywhere or offsets differ between users.
         model.setEOL(0); // EndOfLineSequence.LF
-
-        // Seed template on first sync if document is empty
-        if (!seeded && ytext.length === 0) {
-          doc.transact(() => {
-            if (ytext.length === 0 && !meta.has("seeded")) {
-              const compiler = byId(roomState.get("compilerId") || "python-3.14");
-              ytext.insert(0, compiler.hello);
-              meta.set("seeded", true);
-              seeded = true;
-            }
-          });
-        }
       }).catch(err => console.error("Failed to load MonacoBinding:", err));
     }
   });
@@ -140,20 +134,13 @@ export function connect(
     // isSynced is still false while the server's saved state is being applied, so callers can tell history from live edits.
     {
       getRoomState: () => roomState, getAwareness: () => provider.awareness, getStdin: () => stdin, isSynced: () => provider.synced,
-      // A request to the room (run, runTests), sent as a y-partyserver custom message on the same websocket, after any edits.
+      // A request to the room (run, runTests, language), sent as a y-partyserver custom message on the same websocket, after any edits.
       // false when not connected: sendMessage would drop it (or throw while connecting) without a word.
       refused: (cb: () => void) => { onRefused = cb; },
       send: (message: object) => {
         if (!provider.wsconnected) return false;
         provider.sendMessage(JSON.stringify(message));
         return true;
-      },
-      // Runs cb once the server's saved state is in (right away if it already is). Returns an unsubscribe.
-      whenSynced: (cb: () => void) => {
-        if (provider.synced) { cb(); return () => {}; }
-        const onSynced = (synced: boolean) => { if (synced) { provider.off("synced", onSynced); cb(); } };
-        provider.on("synced", onSynced);
-        return () => provider.off("synced", onSynced);
       }
     }
   ] as const;

@@ -3,6 +3,7 @@
 import { AnimatePresence, LayoutGroup, motion } from "framer-motion";
 import { ArrowRight, Check, Link2, MousePointer2, Palette, Plus, RefreshCw, User } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getTurnstileToken, saveRoomToken } from "@/lib/turnstile";
 
 type Mode = "create" | "join";
 
@@ -54,6 +55,7 @@ export function RoomPanel({ onEnter }: { onEnter: (entry: RoomEntry) => void }) 
   const isCustom = !COLORS.includes(color);
   const nameRef = useRef<HTMLInputElement>(null);
   const joinRef = useRef<HTMLInputElement>(null);
+  const solved = useRef<{ token: string; at: number } | null>(null); // Turnstile, solved early for Create
 
   // Generated on the client to avoid a hydration mismatch; name and colour are remembered.
   useEffect(() => {
@@ -72,6 +74,8 @@ export function RoomPanel({ onEnter }: { onEnter: (entry: RoomEntry) => void }) 
     // Arrived from a shared link (/?join=<id>): open Join with the room filled in; the name field is next.
     const join = parseId(new URLSearchParams(location.search).get("join") ?? "");
     if (ID_RE.test(join)) { setMode("join"); setJoinInput(join); setTimeout(() => nameRef.current?.focus(), 80); }
+    // A new room's bot check, solved while the name is typed, so creating it doesn't wait ~2 s for one.
+    else getTurnstileToken(10_000).then(token => { if (token) solved.current = { token, at: Date.now() }; });
     // SVG backdrop filters only work in Chromium; others get plain frosted glass.
     setLens(/Chrome\//.test(navigator.userAgent) && !/OPR\//.test(navigator.userAgent));
   }, []);
@@ -100,6 +104,7 @@ export function RoomPanel({ onEnter }: { onEnter: (entry: RoomEntry) => void }) 
       try { return localStorage.getItem("flux-id") || crypto.randomUUID(); }
       catch { return crypto.randomUUID(); }
     })();
+    if (mode === "create" && solved.current) { saveRoomToken(parsedRoomId, solved.current.token, solved.current.at); solved.current = null; } // works once
     onEnter({ mode, id: userId, room: parsedRoomId, user: { id: userId, name: cleanName, color } });
   };
 

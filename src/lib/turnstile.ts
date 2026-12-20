@@ -43,3 +43,22 @@ export const getTurnstileToken = (timeoutMs: number): Promise<string | null> => 
     }, () => done(null));
   });
 };
+
+// A token solved on the landing page, handed to the new room's first connection through sessionStorage (never the URL:
+// links get shared and logged). Tokens last 300 s and work once; an older one is dropped and the room asks as before.
+const TOKEN_MAX_AGE_MS = 270_000;
+const tokenKey = (room: string) => `flux-cf:${room}`;
+
+export const saveRoomToken = (room: string, token: string, solvedAt: number) => {
+  try { sessionStorage.setItem(tokenKey(room), JSON.stringify({ token, solvedAt })); } catch { /* storage blocked */ }
+};
+
+export const takeRoomToken = (room: string, now = Date.now()): string | null => {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(tokenKey(room)) ?? "null");
+    sessionStorage.removeItem(tokenKey(room));
+    return typeof saved?.token === "string" && now - saved.solvedAt < TOKEN_MAX_AGE_MS ? saved.token : null;
+  } catch {
+    return null;
+  }
+};
